@@ -1,15 +1,15 @@
-// daemon connects to the tunnel server and forwards tunneled HTTP requests
-// to a local port on the host machine.
+// daemon connects to the tunnel server over WebSocket and forwards tunneled
+// HTTP requests to a local port on the host machine.
 //
 // Usage (Windows or Linux):
 //
-//	go run ./daemon --server=YOUR_SERVER:8080 --port=3000
+//	go run ./daemon --server=wss://gotunnel-production.up.railway.app/tunnel --port=3000
 //
 // Flags:
 //
-//	--server   address of the tunnel server   (default: localhost:8080)
-//	--port     local port to forward to       (default: 3000)
-//	--retry    seconds between reconnects     (default: 5)
+//	--server   WebSocket URL of the tunnel server  (default: ws://localhost:8080/tunnel)
+//	--port     local port to forward to            (default: 3000)
+//	--retry    seconds between reconnects          (default: 5)
 package main
 
 import (
@@ -24,22 +24,20 @@ import (
 	"time"
 
 	"github.com/Arnab-cloud/gotunnel/shared"
+	"github.com/gorilla/websocket"
 )
 
 var (
-	serverAddr = flag.String("server", "localhost:8080", "tunnel server address (host:port)")
+	serverURL  = flag.String("server", "ws://localhost:8080/tunnel", "tunnel server WebSocket URL")
 	localPort  = flag.Int("port", 3000, "local port to forward to")
 	retryDelay = flag.Int("retry", 5, "reconnect delay in seconds")
 )
-
-// handshake must match the constant in server/main.go exactly.
-const handshake = "TUNNEL-CONNECT\n"
 
 func main() {
 	flag.Parse()
 
 	for {
-		log.Printf("connecting to tunnel server %s ...", *serverAddr)
+		log.Printf("connecting to %s ...", *serverURL)
 		if err := run(); err != nil {
 			log.Printf("disconnected: %v — retrying in %ds", err, *retryDelay)
 		}
@@ -48,18 +46,17 @@ func main() {
 }
 
 func run() error {
-	conn, err := net.DialTimeout("tcp", *serverAddr, 10*time.Second)
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 10 * time.Second,
+	}
+
+	ws, _, err := dialer.Dial(*serverURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
-	defer conn.Close()
+	defer ws.Close()
 
-	// Send the magic handshake so the server routes this connection to the
-	// tunnel handler instead of the HTTP handler.
-	if _, err := fmt.Fprint(conn, handshake); err != nil {
-		return fmt.Errorf("send handshake: %w", err)
-	}
-
+	conn := shared.NewWSConn(ws)
 	framer := shared.NewFramer(conn)
 	mux := shared.NewMux(framer)
 
