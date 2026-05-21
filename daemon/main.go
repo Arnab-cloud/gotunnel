@@ -3,13 +3,13 @@
 //
 // Usage (Windows or Linux):
 //
-//	go run ./daemon --server=YOUR_SERVER:7000 --port=3000
+//	go run ./daemon --server=YOUR_SERVER:8080 --port=3000
 //
 // Flags:
 //
-//	--server   address of the tunnel server's tunnel listener  (default: localhost:7000)
-//	--port     local port to forward requests to               (default: 3000)
-//	--retry    seconds between reconnect attempts              (default: 5)
+//	--server   address of the tunnel server   (default: localhost:8080)
+//	--port     local port to forward to       (default: 3000)
+//	--retry    seconds between reconnects     (default: 5)
 package main
 
 import (
@@ -27,10 +27,13 @@ import (
 )
 
 var (
-	serverAddr = flag.String("server", "localhost:7000", "tunnel server address (host:port)")
+	serverAddr = flag.String("server", "localhost:8080", "tunnel server address (host:port)")
 	localPort  = flag.Int("port", 3000, "local port to forward to")
 	retryDelay = flag.Int("retry", 5, "reconnect delay in seconds")
 )
+
+// handshake must match the constant in server/main.go exactly.
+const handshake = "TUNNEL-CONNECT\n"
 
 func main() {
 	flag.Parse()
@@ -51,11 +54,16 @@ func run() error {
 	}
 	defer conn.Close()
 
+	// Send the magic handshake so the server routes this connection to the
+	// tunnel handler instead of the HTTP handler.
+	if _, err := fmt.Fprint(conn, handshake); err != nil {
+		return fmt.Errorf("send handshake: %w", err)
+	}
+
 	framer := shared.NewFramer(conn)
 	mux := shared.NewMux(framer)
 
 	// The first frame on stream 0 carries our assigned public URL.
-	// We read it before starting the mux loop so we can print it.
 	urlFrame, err := framer.ReadFrame()
 	if err != nil {
 		return fmt.Errorf("read URL frame: %w", err)
@@ -64,10 +72,8 @@ func run() error {
 	log.Printf("tunnel ready — public URL: %s", publicURL)
 	fmt.Printf("\n  ✓ Forwarding %s  →  localhost:%d\n\n", publicURL, *localPort)
 
-	// Start the mux read loop in the background.
 	go mux.Serve()
 
-	// Handle inbound streams (each one is a single HTTP request from the server).
 	for {
 		stream, err := mux.Accept()
 		if err != nil {
@@ -82,14 +88,12 @@ func run() error {
 func handleStream(stream *shared.Stream, port int) {
 	defer stream.Close()
 
-	// Parse the forwarded HTTP request
 	req, err := http.ReadRequest(bufio.NewReader(stream))
 	if err != nil {
 		log.Printf("[stream %d] parse request: %v", stream.ID(), err)
 		return
 	}
 
-	// Connect to the local service
 	localAddr := fmt.Sprintf("localhost:%d", port)
 	backend, err := net.DialTimeout("tcp", localAddr, 5*time.Second)
 	if err != nil {
@@ -100,14 +104,12 @@ func handleStream(stream *shared.Stream, port int) {
 	}
 	defer backend.Close()
 
-	// Forward the request to the local service
 	if err := req.Write(backend); err != nil {
 		log.Printf("[stream %d] write to backend: %v", stream.ID(), err)
 		writeErrorResponse(stream, http.StatusBadGateway, "daemon write error: "+err.Error())
 		return
 	}
 
-	// Read the response and send it back through the tunnel
 	resp, err := http.ReadResponse(bufio.NewReader(backend), req)
 	if err != nil {
 		log.Printf("[stream %d] read backend response: %v", stream.ID(), err)
@@ -121,7 +123,6 @@ func handleStream(stream *shared.Stream, port int) {
 	}
 }
 
-// writeErrorResponse sends a minimal HTTP error response back through the stream.
 func writeErrorResponse(w io.Writer, code int, msg string) {
 	body := msg + "\n"
 	fmt.Fprintf(w,

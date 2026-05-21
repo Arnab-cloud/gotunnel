@@ -1,15 +1,14 @@
-// server listens for:
-//  1. Daemon TCP connections on TUNNEL_ADDR (default :7000)
-//  2. Public HTTP requests on HTTP_ADDR  (default :8080)
+// server listens on a single port (:8080) for both daemon tunnel connections
+// and public HTTP requests.
 //
-// When a daemon connects it is assigned a random token/path prefix.
-// Incoming HTTP requests whose first path segment matches the token are
-// forwarded through the tunnel to the daemon.
+// When a new TCP connection arrives, the server peeks at the first bytes.
+// If it matches the daemon handshake magic, the connection is handed to the
+// tunnel handler. Otherwise it is served as a normal HTTP request.
 //
 // Usage:
 //
 //	go run ./server
-//	TUNNEL_ADDR=:7000 HTTP_ADDR=:8080 BASE_DOMAIN=tunnel.example.com go run ./server
+//	HTTP_ADDR=:8080 BASE_DOMAIN=tunnel.example.com go run ./server
 package main
 
 import (
@@ -39,10 +38,13 @@ func envOr(key, def string) string {
 }
 
 var (
-	tunnelAddr = envOr("TUNNEL_ADDR", ":7000")
 	httpAddr   = envOr("HTTP_ADDR", ":8080")
 	baseDomain = envOr("BASE_DOMAIN", "localhost:8080")
 )
+
+// handshake is the magic string the daemon sends immediately after connecting.
+// It must not look like a valid HTTP method to avoid ambiguity.
+const handshake = "TUNNEL-CONNECT\n"
 
 // ─── tunnel registry ────────────────────────────────────────────────────────
 
@@ -52,7 +54,6 @@ type tunnel struct {
 	nextSID atomic.Uint32
 }
 
-// nextStreamID returns the next odd stream ID (server-initiated).
 func (t *tunnel) nextStreamID() uint32 {
 	return t.nextSID.Add(2)
 }
@@ -93,24 +94,90 @@ func randomToken() string {
 	return hex.EncodeToString(b)
 }
 
-// ─── daemon listener ────────────────────────────────────────────────────────
+// ─── connection dispatcher ───────────────────────────────────────────────────
 
-func serveDaemon(reg *registry) {
-	ln, err := net.Listen("tcp", tunnelAddr)
-	if err != nil {
-		log.Fatalf("tunnel listen %s: %v", tunnelAddr, err)
-	}
-	log.Printf("tunnel listener on %s", tunnelAddr)
+// connDispatcher accepts raw TCP connections on a single port and routes them
+// to either the daemon handler or the HTTP server based on the handshake magic.
+type connDispatcher struct {
+	reg        *registry
+	httpServer *http.Server
+}
 
+func (d *connDispatcher) serve(ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			log.Printf("tunnel accept: %v", err)
+			log.Printf("accept: %v", err)
 			continue
 		}
-		go handleDaemon(conn, reg)
+		go d.dispatch(conn)
 	}
 }
+
+func (d *connDispatcher) dispatch(conn net.Conn) {
+	br := bufio.NewReader(conn)
+
+	// Peek at exactly len(handshake) bytes — nothing is consumed from the conn.
+	magic, err := br.Peek(len(handshake))
+	if err != nil {
+		// Not enough bytes or connection closed before we could decide.
+		conn.Close()
+		return
+	}
+
+	if string(magic) == handshake {
+		// Consume the handshake bytes so the framer sees clean data.
+		br.Discard(len(handshake))
+		// Pass the bufio.Reader-wrapped conn so we don't lose buffered bytes.
+		handleDaemon(&bufferedConn{br: br, Conn: conn}, d.reg)
+	} else {
+		// Wrap in bufferedConn so the HTTP server can read the already-peeked bytes.
+		httpConn := &bufferedConn{br: br, Conn: conn}
+		http.Serve(newSingleListener(httpConn), d.httpServer.Handler)
+	}
+}
+
+// ─── bufferedConn ────────────────────────────────────────────────────────────
+
+// bufferedConn wraps a net.Conn with a bufio.Reader so that bytes peeked
+// during dispatch are not lost when subsequent reads are performed.
+type bufferedConn struct {
+	br *bufio.Reader
+	net.Conn
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.br.Read(p)
+}
+
+// ─── singleListener ──────────────────────────────────────────────────────────
+
+// singleListener is a net.Listener that yields exactly one connection then
+// blocks forever. Used to hand a single conn to http.Serve.
+type singleListener struct {
+	conn net.Conn
+	once sync.Once
+	ch   chan net.Conn
+}
+
+func newSingleListener(conn net.Conn) *singleListener {
+	ch := make(chan net.Conn, 1)
+	ch <- conn
+	return &singleListener{conn: conn, ch: ch}
+}
+
+func (l *singleListener) Accept() (net.Conn, error) {
+	c, ok := <-l.ch
+	if !ok {
+		return nil, fmt.Errorf("listener closed")
+	}
+	return c, nil
+}
+
+func (l *singleListener) Close() error   { return nil }
+func (l *singleListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+// ─── daemon handler ──────────────────────────────────────────────────────────
 
 func handleDaemon(conn net.Conn, reg *registry) {
 	tok := randomToken()
@@ -118,12 +185,12 @@ func handleDaemon(conn net.Conn, reg *registry) {
 	mux := shared.NewMux(framer)
 
 	t := &tunnel{id: tok, mux: mux}
-	t.nextSID.Store(1) // server uses odd stream IDs; first Add(2) → 3, so seed 1
+	t.nextSID.Store(1) // server uses odd stream IDs
 
 	reg.register(tok, t)
 	log.Printf("[%s] daemon connected from %s", tok, conn.RemoteAddr())
 
-	// Send the assigned public URL to the daemon on the control stream (ID=0)
+	// Send the assigned public URL to the daemon on the control stream (ID=0).
 	url := fmt.Sprintf("http://%s/%s", baseDomain, tok)
 	_ = framer.WriteFrame(shared.Frame{
 		Type:     shared.FrameData,
@@ -131,7 +198,7 @@ func handleDaemon(conn net.Conn, reg *registry) {
 		Payload:  []byte(url),
 	})
 
-	// Keepalive pings
+	// Keepalive pings every 30 seconds.
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -142,14 +209,14 @@ func handleDaemon(conn net.Conn, reg *registry) {
 		}
 	}()
 
-	mux.Serve() // blocks until connection is closed
+	mux.Serve() // blocks until connection drops
 
 	reg.remove(tok)
 	conn.Close()
 	log.Printf("[%s] daemon disconnected", tok)
 }
 
-// ─── HTTP proxy handler ─────────────────────────────────────────────────────
+// ─── HTTP proxy handler ──────────────────────────────────────────────────────
 
 type proxyHandler struct{ reg *registry }
 
@@ -166,7 +233,6 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rewrite URL so the daemon's local server sees a clean path
 	r.URL.Path = rest
 	if r.URL.Path == "" {
 		r.URL.Path = "/"
@@ -182,18 +248,15 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stream.Close()
 	}()
 
-	// Forward the HTTP request into the tunnel stream
 	if err := r.Write(stream); err != nil {
 		http.Error(w, "failed to write request into tunnel: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	// Signal no more data from our side
 	if err := stream.CloseWrite(); err != nil {
 		http.Error(w, "tunnel close-write error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 
-	// Read HTTP response back from the stream
 	resp, err := http.ReadResponse(bufio.NewReader(stream), r)
 	if err != nil {
 		http.Error(w, "failed to read response from tunnel: "+err.Error(), http.StatusBadGateway)
@@ -223,18 +286,23 @@ func splitToken(path string) (token, rest string) {
 	return path, "/"
 }
 
-// ─── main ───────────────────────────────────────────────────────────────────
+// ─── main ────────────────────────────────────────────────────────────────────
 
 func main() {
 	reg := newRegistry()
-	go serveDaemon(reg)
 
-	log.Printf("HTTP proxy on %s  (base domain: %s)", httpAddr, baseDomain)
-	srv := &http.Server{
-		Addr:         httpAddr,
+	ln, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", httpAddr, err)
+	}
+	log.Printf("listening on %s (HTTP + tunnel, base domain: %s)", httpAddr, baseDomain)
+
+	httpSrv := &http.Server{
 		Handler:      &proxyHandler{reg: reg},
 		ReadTimeout:  60 * time.Second,
 		WriteTimeout: 60 * time.Second,
 	}
-	log.Fatal(srv.ListenAndServe())
+
+	dispatcher := &connDispatcher{reg: reg, httpServer: httpSrv}
+	dispatcher.serve(ln) // blocks forever
 }
