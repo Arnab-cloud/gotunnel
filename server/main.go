@@ -133,11 +133,21 @@ func tunnelHandler(reg *registry) http.HandlerFunc {
 			Payload:  []byte(url),
 		})
 
-		// Keepalive pings every 30 seconds.
+		// Keepalive pings every 20 seconds.
 		go func() {
-			ticker := time.NewTicker(30 * time.Second)
+			ticker := time.NewTicker(20 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
+
+				// WebSocket-level ping — visible to Render's proxy, resets idle timeout
+				if err := ws.WriteControl(
+					websocket.PingMessage,
+					[]byte("ping"),
+					time.Now().Add(5*time.Second),
+				); err != nil {
+					return
+				}
+
 				if err := framer.WriteFrame(shared.Frame{Type: shared.FramePing}); err != nil {
 					return
 				}
